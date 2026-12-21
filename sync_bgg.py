@@ -3,6 +3,7 @@ import json
 import time
 import urllib.request
 import urllib.error
+import html
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
 
@@ -98,9 +99,14 @@ def parse_details(item, updated):
     language = [{"label": x.get("value"), "votes": int(x.get("numvotes") or 0)}
                 for x in item.findall("poll[@name='language_dependence']/results/result")]
     comments = item.find("comments")
-    return {"schema": 1, "filter_schema": 1, "table_schema": 1, "type": kind,
+    return {"schema": 1, "filter_schema": 1, "table_schema": 2, "type": kind,
+            "description": html.unescape(item.findtext("description") or "").strip(),
+            "honors": taxonomy("boardgamehonor"), "subdomains": taxonomy("boardgamesubdomain"),
+            "gallery": list(dict.fromkeys(x.text for x in item.findall("versions/item/image")
+                            if x.text and x.text.startswith("https://cf.geekdo-images.com/")))[:6],
             "designers": taxonomy("boardgamedesigner"), "families": taxonomy("boardgamefamily"),
-            "integrates": taxonomy("boardgameintegration"), "reimplements": taxonomy("boardgamereimplementation"),
+            "integrates": taxonomy("boardgameintegration"), "reimplements": taxonomy("boardgamereimplementation") + taxonomy("reimplements"),
+            "reimplementedBy": taxonomy("reimplementation"),
             "community": votes, "language": language,
             "commentCount": as_int(comments.get("totalitems")) if comments is not None else None,
             "comments": [x.get("value")[:600] for x in item.findall("comments/comment") if x.get("value")][:5], "updated": updated,
@@ -124,7 +130,7 @@ def enrich_games(games):
     for game_id in sorted({g["id"] for g in games}):
         detail = cache.get(game_id)
         try:
-            fresh = detail and detail.get("table_schema") == 1 and detail.get("filter_schema") == 1 and (now - datetime.fromisoformat(detail["updated"])).total_seconds() < 30 * 86400
+            fresh = detail and detail.get("table_schema") == 2 and detail.get("filter_schema") == 1 and (now - datetime.fromisoformat(detail["updated"])).total_seconds() < 30 * 86400
         except (KeyError, ValueError, TypeError):
             fresh = False
         if not fresh:
@@ -133,7 +139,7 @@ def enrich_games(games):
     for offset in range(0, len(needed), 20):
         batch = needed[offset:offset + 20]
         try:
-            response = fetch_xml("https://boardgamegeek.com/xmlapi2/thing?id=" + ",".join(map(str, batch)) + "&stats=1&comments=1&pagesize=5&page=1")
+            response = fetch_xml("https://boardgamegeek.com/xmlapi2/thing?id=" + ",".join(map(str, batch)) + "&stats=1&versions=1&comments=1&pagesize=5&page=1")
             returned = set()
             for item in response.findall("item"):
                 game_id = as_int(item.attrib.get("id"))
@@ -315,7 +321,7 @@ with open("collection.json.tmp", "w", encoding="utf-8") as f:
     json.dump(
         result,
         f,
-        indent=2,
+        separators=(",", ":"),
         ensure_ascii=False
     )
 
