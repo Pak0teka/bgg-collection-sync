@@ -89,7 +89,21 @@ def parse_details(item, updated):
     weight = as_float(weight_node.attrib.get("value")) if weight_node is not None else None
     taxonomy = lambda name: [{"id": as_int(x.attrib.get("id")), "name": x.attrib.get("value", "")}
                              for x in item.findall("link") if x.attrib.get("type") == name]
-    return {"schema": 1, "filter_schema": 1, "type": kind, "updated": updated,
+    votes = []
+    for poll in item.findall("poll[@name='suggested_numplayers']/results"):
+        counts = {x.get("value"): int(x.get("numvotes") or 0) for x in poll.findall("result")}
+        votes.append({"players": poll.get("numplayers"), "best": counts.get("Best", 0),
+                      "recommended": counts.get("Recommended", 0), "notRecommended": counts.get("Not Recommended", 0),
+                      "total": sum(counts.values())})
+    language = [{"label": x.get("value"), "votes": int(x.get("numvotes") or 0)}
+                for x in item.findall("poll[@name='language_dependence']/results/result")]
+    comments = item.find("comments")
+    return {"schema": 1, "filter_schema": 1, "table_schema": 1, "type": kind,
+            "designers": taxonomy("boardgamedesigner"), "families": taxonomy("boardgamefamily"),
+            "integrates": taxonomy("boardgameintegration"), "reimplements": taxonomy("boardgamereimplementation"),
+            "community": votes, "language": language,
+            "commentCount": as_int(comments.get("totalitems")) if comments is not None else None,
+            "comments": [x.get("value")[:600] for x in item.findall("comments/comment") if x.get("value")][:5], "updated": updated,
             "complexity": weight if weight and 1 <= weight <= 5 else None,
             "categories": taxonomy("boardgamecategory"), "mechanics": taxonomy("boardgamemechanic"),
             "base_games": list(bases.values()), "expansions": list(expansions.values())}
@@ -110,7 +124,7 @@ def enrich_games(games):
     for game_id in sorted({g["id"] for g in games}):
         detail = cache.get(game_id)
         try:
-            fresh = detail and detail.get("filter_schema") == 1 and (now - datetime.fromisoformat(detail["updated"])).total_seconds() < 30 * 86400
+            fresh = detail and detail.get("table_schema") == 1 and detail.get("filter_schema") == 1 and (now - datetime.fromisoformat(detail["updated"])).total_seconds() < 30 * 86400
         except (KeyError, ValueError, TypeError):
             fresh = False
         if not fresh:
@@ -119,7 +133,7 @@ def enrich_games(games):
     for offset in range(0, len(needed), 20):
         batch = needed[offset:offset + 20]
         try:
-            response = fetch_xml("https://boardgamegeek.com/xmlapi2/thing?id=" + ",".join(map(str, batch)) + "&stats=1")
+            response = fetch_xml("https://boardgamegeek.com/xmlapi2/thing?id=" + ",".join(map(str, batch)) + "&stats=1&comments=1&pagesize=5&page=1")
             returned = set()
             for item in response.findall("item"):
                 game_id = as_int(item.attrib.get("id"))
