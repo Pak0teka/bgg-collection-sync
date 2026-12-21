@@ -73,6 +73,35 @@ def fetch_xml(url):
     raise RuntimeError("BGG no respondió tras seis intentos")
 
 
+def edition_publishers(item):
+    def names(node):
+        return list(dict.fromkeys(x.get("value").strip() for x in node.findall("link")
+                                  if x.get("type") == "boardgamepublisher" and (x.get("value") or "").strip()))
+    publishers = names(item)
+    primary = next((x.get("value") for x in item.findall("link")
+                    if x.get("type") == "boardgamepublisher" and x.get("primary", "").lower() in ("true", "1")), None)
+    editions = []
+    spanish = []
+    for version in item.findall("versions/item"):
+        labels = names(version)
+        if not labels:
+            continue
+        year_node = version.find("yearpublished")
+        year = as_int(year_node.get("value")) if year_node is not None else None
+        name = next((x.get("value", "") for x in version.findall("name") if x.get("type") == "primary"), "")
+        languages = [x.get("value", "") for x in version.findall("link") if x.get("type") == "language"]
+        if year and year > 0:
+            editions.append((year, as_int(version.get("id")) or 0, labels))
+        if "Spanish" in languages or any(x in name.casefold() for x in ("spanish", "español", "castellano", "spain")):
+            spanish.append({"name": name, "year": year, "publishers": labels, "languages": len(languages)})
+    earliest = []
+    if editions:
+        first_year = min(x[0] for x in editions)
+        earliest = list(dict.fromkeys(p for year, _, labels in sorted(editions) if year == first_year for p in labels))
+    return {"primary": primary, "first": publishers[0] if publishers else None,
+            "earliest": earliest, "spanish": spanish}
+
+
 def parse_details(item, updated):
     kind = item.attrib.get("type")
     if kind not in ("boardgame", "boardgameexpansion", "boardgameaccessory"):
@@ -105,11 +134,12 @@ def parse_details(item, updated):
     language = [{"label": x.get("value"), "votes": int(x.get("numvotes") or 0)}
                 for x in item.findall("poll[@name='language_dependence']/results/result")]
     comments = item.find("comments")
-    return {"schema": 1, "filter_schema": 1, "table_schema": 3, "type": kind,
+    return {"schema": 1, "filter_schema": 1, "table_schema": 4, "type": kind,
             "description": html.unescape(item.findtext("description") or "").strip(),
             "honors": taxonomy("boardgamehonor"), "subdomains": taxonomy("boardgamesubdomain"),
             "gallery": list(dict.fromkeys(x.text for x in item.findall("versions/item/image")
                             if x.text and x.text.startswith("https://cf.geekdo-images.com/")))[:6],
+            "publication": edition_publishers(item),
             "designers": taxonomy("boardgamedesigner"), "artists": taxonomy("boardgameartist"), "families": taxonomy("boardgamefamily"),
             "integrates": taxonomy("boardgameintegration"), "reimplements": implementations(True),
             "reimplementedBy": implementations(False),
@@ -136,7 +166,7 @@ def enrich_games(games):
     for game_id in sorted({g["id"] for g in games}):
         detail = cache.get(game_id)
         try:
-            fresh = detail and detail.get("table_schema") == 3 and detail.get("filter_schema") == 1 and (now - datetime.fromisoformat(detail["updated"])).total_seconds() < 30 * 86400
+            fresh = detail and detail.get("table_schema") == 4 and detail.get("filter_schema") == 1 and (now - datetime.fromisoformat(detail["updated"])).total_seconds() < 30 * 86400
         except (KeyError, ValueError, TypeError):
             fresh = False
         if not fresh:
