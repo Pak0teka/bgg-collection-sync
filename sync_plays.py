@@ -72,16 +72,64 @@ def collect(token):
     return {"schema": 1, "username": USERNAME, "updated": datetime.now(timezone.utc).isoformat(),
             "plays": sorted(merged.values(), key=lambda p: (p["date"], p["id"]), reverse=True)}
 
-def encrypt(payload, public_key):
+def encrypt(payload, public_key, context=b"pakoteca-bgg-plays-v1"):
     from cryptography.hazmat.primitives import hashes, serialization
     from cryptography.hazmat.primitives.asymmetric import padding
     from cryptography.hazmat.primitives.ciphers.aead import AESGCM
     key, iv = os.urandom(32), os.urandom(12)
     public = serialization.load_pem_public_key(public_key.encode())
     wrapped = public.encrypt(key, padding.OAEP(mgf=padding.MGF1(hashes.SHA256()), algorithm=hashes.SHA256(), label=None))
-    ciphertext = AESGCM(key).encrypt(iv, json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode(), b"pakoteca-bgg-plays-v1")
+    ciphertext = AESGCM(key).encrypt(iv, json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode(), context)
     b64 = lambda x: base64.b64encode(x).decode()
     return {"schema": 1, "updated": payload["updated"], "wrappedKey": b64(wrapped), "iv": b64(iv), "ciphertext": b64(ciphertext)}
+
+def sync_comments(token):
+    """Separate encrypted reader cache. Never copy player records or author identifiers."""
+    import subprocess
+    from pathlib import Path
+    from html import unescape
+    root = Path("reader")
+    root.mkdir(exist_ok=True)
+    public = Path("pakoteca-history-public.pem").read_text(encoding="utf-8")
+    games = json.loads(Path("collection.json").read_text(encoding="utf-8"))["games"]
+    now = datetime.now(timezone.utc)
+    ids = set()
+    for g in games:
+        gid = integer(g["id"])
+        detail = g.get("bgg_details") or {}
+        if not gid or detail.get("type") != "boardgame" or not detail.get("commentCount"):
+            continue
+        path = root / f"{gid}.json"
+        if path.exists():
+            meta = json.loads(path.read_text())
+            if (now - datetime.fromisoformat(meta["updated"])).days < 30:
+                continue
+        ids.add(gid)
+    pending = sorted(ids)
+    written = 0
+    for start in range(0, len(pending), 20):
+        batch = pending[start:start + 20]
+        url = "https://boardgamegeek.com/xmlapi2/thing?comments=1&pagesize=100&page=1&id=" + ",".join(map(str, batch))
+        time.sleep(5.2)
+        req = urllib.request.Request(url, headers={"Authorization": f"Bearer {token}", "User-Agent": "Pakoteca-Reader/1.0"})
+        with urllib.request.urlopen(req, timeout=60) as response:
+            xml = ET.fromstring(response.read())
+        if xml.tag != "items" or xml.find("error") is not None:
+            raise ValueError("Invalid BGG comments response")
+        for item in xml.findall("item"):
+            gid = integer(item.get("id"))
+            if gid not in batch:
+                continue
+            comments = [unescape(c.get("value").strip()) for c in item.findall("comments/comment") if (c.get("value") or "").strip()]
+            if not comments:
+                continue
+            path = root / f"{gid}.json"
+            data = {"updated": now.isoformat(), "gameId": gid, "comments": comments}
+            envelope = encrypt(data, public, b"pakoteca-reader-v1")
+            path.write_text(json.dumps(envelope, separators=(",", ":")), encoding="utf-8")
+            subprocess.run(["git", "add", "--", str(path)], check=True)
+            written += 1
+    print(f"Reader: {written} games updated.")
 
 if __name__ == "__main__":
     token = os.environ.get("BGG_TOKEN")
@@ -95,3 +143,8 @@ if __name__ == "__main__":
     os.replace("plays.encrypted.json.tmp", "plays.encrypted.json")
     print(f"Encrypted history updated: {len(payload['plays'])} BGG records. No player data logged.")
 
+
+    try:
+        sync_comments(token)
+    except Exception as error:
+        print(f"Reader update partial: {type(error).__name__}. Retaining previous comments.")
