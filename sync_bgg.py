@@ -90,6 +90,12 @@ def parse_details(item, updated):
     weight = as_float(weight_node.attrib.get("value")) if weight_node is not None else None
     taxonomy = lambda name: [{"id": as_int(x.attrib.get("id")), "name": x.attrib.get("value", "")}
                              for x in item.findall("link") if x.attrib.get("type") == name]
+    # Inbound links point to the earlier game this title reimplements.
+    def implementations(inbound):
+        return [{"id": as_int(x.get("id")), "name": x.get("value", "")}
+                for x in item.findall("link") if x.get("type") == "boardgameimplementation"
+                and (x.get("inbound") == "true") == inbound]
+
     votes = []
     for poll in item.findall("poll[@name='suggested_numplayers']/results"):
         counts = {x.get("value"): int(x.get("numvotes") or 0) for x in poll.findall("result")}
@@ -99,14 +105,14 @@ def parse_details(item, updated):
     language = [{"label": x.get("value"), "votes": int(x.get("numvotes") or 0)}
                 for x in item.findall("poll[@name='language_dependence']/results/result")]
     comments = item.find("comments")
-    return {"schema": 1, "filter_schema": 1, "table_schema": 2, "type": kind,
+    return {"schema": 1, "filter_schema": 1, "table_schema": 3, "type": kind,
             "description": html.unescape(item.findtext("description") or "").strip(),
             "honors": taxonomy("boardgamehonor"), "subdomains": taxonomy("boardgamesubdomain"),
             "gallery": list(dict.fromkeys(x.text for x in item.findall("versions/item/image")
                             if x.text and x.text.startswith("https://cf.geekdo-images.com/")))[:6],
-            "designers": taxonomy("boardgamedesigner"), "families": taxonomy("boardgamefamily"),
-            "integrates": taxonomy("boardgameintegration"), "reimplements": taxonomy("boardgamereimplementation") + taxonomy("reimplements"),
-            "reimplementedBy": taxonomy("reimplementation"),
+            "designers": taxonomy("boardgamedesigner"), "artists": taxonomy("boardgameartist"), "families": taxonomy("boardgamefamily"),
+            "integrates": taxonomy("boardgameintegration"), "reimplements": implementations(True),
+            "reimplementedBy": implementations(False),
             "community": votes, "language": language,
             "commentCount": as_int(comments.get("totalitems")) if comments is not None else None,
             "comments": [x.get("value")[:600] for x in item.findall("comments/comment") if x.get("value")][:5], "updated": updated,
@@ -130,7 +136,7 @@ def enrich_games(games):
     for game_id in sorted({g["id"] for g in games}):
         detail = cache.get(game_id)
         try:
-            fresh = detail and detail.get("table_schema") == 2 and detail.get("filter_schema") == 1 and (now - datetime.fromisoformat(detail["updated"])).total_seconds() < 30 * 86400
+            fresh = detail and detail.get("table_schema") == 3 and detail.get("filter_schema") == 1 and (now - datetime.fromisoformat(detail["updated"])).total_seconds() < 30 * 86400
         except (KeyError, ValueError, TypeError):
             fresh = False
         if not fresh:
