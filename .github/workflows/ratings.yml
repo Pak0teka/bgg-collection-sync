@@ -1,0 +1,31 @@
+name: Sync PAKOTECA ratings
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'sync_ratings.py'
+      - '.github/workflows/ratings.yml'
+  workflow_dispatch:
+  schedule:
+    - cron: '39 9 * * *'
+concurrency:
+  group: pakoteca-ratings
+  cancel-in-progress: false
+permissions:
+  contents: write
+jobs:
+  ratings:
+    runs-on: ubuntu-latest
+    timeout-minutes: 210
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install cryptography==46.0.3
+      - name: Save encrypted comment batches and aggregate votes
+        env:
+          BGG_TOKEN: ${{ secrets.BGG_TOKEN }}
+        run: python -u sync_ratings.py
