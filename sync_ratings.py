@@ -103,71 +103,183 @@ def publish():
         subprocess.run(["git","-c","user.name=github-actions[bot]","-c",
                         "user.email=41898282+github-actions[bot]@users.noreply.github.com",
                         "commit","--quiet","--only","-m","Refresh encrypted rating snapshots","--",str(ROOT)],check=True)
-        subprocess.run(["git","push","origin","HEAD:main"],check=True)
+        for _ in range(3):
+            subprocess.run(["git","fetch","origin","main"],check=True)
+            subprocess.run(["git","-c","user.name=github-actions[bot]","-c","user.email=41898282+github-actions[bot]@users.noreply.github.com","rebase","FETCH_HEAD"],check=True)
+            if not subprocess.run(["git","push","origin","HEAD:main"]).returncode: return
+        raise RuntimeError("Unable to publish ratings")
+
+def report(counts, errors, running):
+    games = {}
+    for gid, size in counts.items():
+        doc = manifest(gid)
+        active, done = doc.get('building'), doc.get('complete')
+        row = done or active or {}
+        games[gid] = dict(state='error' if gid in errors else 'complete' if done else 'active' if active else 'waiting',
+                          votes=row.get('votes',0), total=row.get('total',size),
+                          comments=row.get('comments',0), updated=row.get('updated'),
+                          refreshing=bool(active and done), recent=doc.get('recent'))
+    (ROOT/'status.json').write_text(json.dumps(dict(games=games, updated=stamp(), running=running),separators=(',',':')))
+
+def recent(gid, public):
+    # The public recent feed is supplemental. Never forward the XML credential.
+    url=f'https://api.geekdo.com/api/collections?objecttype=thing&objectid={gid}&comment=1&sort=comment_tstamp'
+    time.sleep(5.3)
+    with urllib.request.urlopen(urllib.request.Request(url,headers={'Accept':'application/json','User-Agent':'PAKOTECA/2.0'}),timeout=24) as res:
+        source=json.load(res)
+    doc=manifest(gid)
+    rows=source['items']
+    if not isinstance(rows,list) or (not rows and int(source['config']['numitems'])):
+        raise ValueError()
+    import hashlib
+    seen=doc.get('seen',[])
+    notes=[]
+    keys=[]
+    for item in rows:
+        try:
+            rating=float(item.get('rating') or 0)
+        except (ValueError,TypeError):
+            continue
+        user=item.get('user') or {}
+        text=(((item.get('textfield') or {}).get('comment') or {}).get('value') or '').strip()
+        if not (1<=rating<=10 and text and user.get('username')):
+            continue
+        iso=user.get('isocountry') or ('ES' if user.get('country') in ('Spain','España') else '')
+        row=dict(user=user['username'],text=text,note=rating,country=iso.upper(),date=item.get('comment_tstamp') or '')
+        key=hashlib.sha256(json.dumps(row,sort_keys=True).encode()).hexdigest()
+        keys.append(key)
+        if key not in seen:
+            notes.append(row)
+    if notes:
+        gen=int(time.time())*1000
+        payload=dict(updated=stamp(),gameId=gid,generation=gen,page=1,comments=notes,bins=[0]*10)
+        (ROOT/f'{gid}-{gen}-1.json').write_text(json.dumps(encrypt(payload,public,CONTEXT),separators=(',',':')))
+        doc.setdefault('changes',[]).append(gen)
+        while len(doc['changes'])>40:
+            oldest=doc['changes'].pop(0)
+            (ROOT/f'{gid}-{oldest}-1.json').unlink(missing_ok=True)
+    doc.update(seen=keys,recent=stamp())
+    (ROOT/f'{gid}.json').write_text(json.dumps(doc,separators=(',',':')))
+
+def age(stamp_value):
+    return (datetime.now(timezone.utc)-datetime.fromisoformat(stamp_value)).days if stamp_value else 99999
+
+def plan(counts):
+    fresh, continuing, refresh = [], {}, []
+    for gid,size in counts.items():
+        doc=manifest(gid)
+        active,done=doc.get('building'),doc.get('complete')
+        if active:
+            continuing.setdefault(active['page']+1,[]).append(gid)
+        elif not done:
+            fresh.append(gid)
+        else:
+            changed=size!=done.get('reference')
+            days=(7 if size<=1000 else 21 if size<=10000 else 45) if changed else 90
+            if age(done['updated'])>=days:
+                refresh.append(gid)
+    def batches(ids):
+        ids.sort(key=lambda i:(i!=449774,counts[i]))
+        for pos in range(0,len(ids),20):
+            yield 1,ids[pos:pos+20]
+    new=list(batches(fresh))
+    for pos in range(0,min(20,len(new))):
+        yield new[pos]
+    # Share the daily window between unfinished games and the smallest new titles.
+    for page,ids in sorted(continuing.items(),reverse=True):
+        ids.sort(key=lambda i:(i!=167791,counts[i]))
+        for pos in range(0,len(ids),20):
+            yield page,ids[pos:pos+20]
+    yield from new[20:]
+    yield from batches(refresh)
 
 def sync(token, budget=1500):
     ROOT.mkdir(exist_ok=True)
     public = Path("pakoteca-history-public.pem").read_text()
     games = json.loads(Path("collection.json").read_text())["games"]
     counts = {int(g["id"]):integer((g.get("public") or {}).get("usersrated"),0) for g in games}
-    groups = {}
-    deadline = time.monotonic() + 3*3600
-    for gid, size in counts.items():
-        index = manifest(gid)
-        active = index.get("building")
-        done = index.get("complete")
-        if not active and done and size == done.get("reference") and (datetime.now(timezone.utc)-datetime.fromisoformat(done["updated"])).days < 30:
-            continue
-        if not size and not active:
-            continue
-        groups.setdefault((active or {}).get("page",0)+1,[]).append(gid)
-    requests = 0
-    for first in sorted(groups, reverse=True):
-        queue = groups[first]
-        queue.sort(key=lambda i:(i!=167791, manifest(i).get("complete",{}).get("updated",""),-counts[i]))
-        while queue and requests<budget and time.monotonic()<deadline:
-            batch, queue = queue[:20], queue[20:]
-            if first==1 and requests==0 and 167791 in batch and len(queue)>20:
-                # Include small games to verify the first end-to-end checkpoint.
-                batch, queue = batch[:-2]+queue[-2:], batch[-2:]+queue[:-2]
-            states = {}
+    deadline=time.monotonic()+3*3600
+    requests=0
+    errors=set()
+    def checkpoint(running=True):
+        report(counts,errors,running)
+        publish()
+    checkpoint()
+    try:
+        # Scan the newest page only, cycling older checks and the two initial examples.
+        if token:
+            candidates=sorted(counts,key=lambda i:(i not in (449774,167791),manifest(i).get('recent',''),counts[i]))
+            for pos,gid in enumerate(candidates[:2]):
+                if time.monotonic()>=deadline or requests>=budget: break
+                if age(manifest(gid).get('recent'))<1: continue
+                requests+=1
+                try:
+                    recent(gid,public)
+                    if pos==1: checkpoint()
+                except (OSError,ValueError,KeyError,AttributeError,TypeError):
+                    print("Recent feed unavailable, continuing XML snapshots",flush=True)
+                    if pos>=1: break
+            checkpoint()
+            if not any(True for _ in plan(counts)):
+                for gid in candidates[2:]:
+                    if time.monotonic()>=deadline or requests>=budget: break
+                    if age(manifest(gid).get("recent"))<1: continue
+                    requests+=1
+                    try: recent(gid,public)
+                    except (OSError,ValueError,KeyError,AttributeError,TypeError): break
+                    if requests%25==0: checkpoint()
+        extended=False
+        for first,batch in plan(counts):
+            if time.monotonic()>=deadline or requests>=budget: break
+            states={}
             for gid in batch:
-                index = manifest(gid)
-                data = index.get("building") or {"page":0,"generation":int(time.time()),"parts":[],
-                    "reference":counts[gid],"comments":0,"votes":0}
+                index=manifest(gid)
+                data=index.get('building') or dict(page=0,generation=int(time.time()),parts=[],reference=counts[gid],comments=0,votes=0)
                 states[gid]=(index,data,[0]*10,[])
-            page = first
+            page=first
             try:
                 while states and requests<budget and time.monotonic()<deadline:
-                    groups_xml = fetch(list(states), page, token)
-                    requests += 1
+                    groups_xml=fetch(list(states),page,token)
+                    requests+=1
                     for gid in list(states):
-                        _, data, bins, notes = states[gid]
+                        _,data,bins,notes=states[gid]
                         try:
-                            total, votes, texts = read_page(groups_xml[gid],page)
+                            total,votes,texts=read_page(groups_xml[gid],page)
                         except (KeyError,ValueError):
-                            flush(gid, states.pop(gid), public)
-                            print(f"Skipped incomplete page {page} for {gid}",flush=True)
+                            errors.add(gid)
+                            flush(gid,states.pop(gid),public)
                             continue
                         data.update(page=page,total=total,dirty=True)
-                        data["comments"] += len(texts)
-                        data["votes"] += sum(votes)
-                        for i, n in enumerate(votes):
-                            bins[i] += n
+                        data["comments"]+=len(texts)
+                        data["votes"]+=sum(votes)
+                        for i,n in enumerate(votes): bins[i]+=n
                         notes.extend(texts)
                         if page*PAGE>=total:
-                            flush(gid, states.pop(gid), public)
-                    if requests==1 or page%50==0 or not states:
-                        for gid, state in states.items():
-                            flush(gid,state,public)
-                        publish()
-                        print(f"Saved through page {page}, {len(states)} still active",flush=True)
-                    page += 1
+                            flush(gid,states.pop(gid),public)
+                    if page%25==0 and states:
+                        for gid,state in states.items(): flush(gid,state,public)
+                        checkpoint()
+                    page+=1
+            except RuntimeError:
+                errors.update(states)
+                raise
             finally:
-                for gid,state in states.items():
-                    flush(gid,state,public)
-                publish()
-    print(f"Saved ratings after {requests} batched pages",flush=True)
+                for gid,state in states.items(): flush(gid,state,public)
+            checkpoint()
+            if token and not extended:
+                extended=True
+                for gid in candidates[2:60]:
+                    if time.monotonic()>=deadline or requests>=budget: break
+                    if age(manifest(gid).get('recent'))<1: continue
+                    requests+=1
+                    try:
+                        recent(gid,public)
+                    except (OSError,ValueError,KeyError,AttributeError,TypeError):
+                        break
+                checkpoint()
+    finally:
+        checkpoint(False)
+    print(f"Saved ratings after {requests} calls",flush=True)
 
 if __name__=="__main__":
     sync(os.environ["BGG_TOKEN"])
