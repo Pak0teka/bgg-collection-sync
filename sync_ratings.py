@@ -160,6 +160,7 @@ class AuthorQueue:
         self.path=ROOT/'profiles.json'
         self.state=json.loads(self.path.read_text()) if self.path.exists() else dict(blocks=[],games={},checked={})
         self.checked=self.state['checked']
+        self.profile_issues=set()
         self.processed=0
         self.new_authors=0
         self.cipher=AESGCM(hmac.digest(token.encode(),b'pakoteca-author-spool-v1','sha256'))
@@ -299,10 +300,13 @@ def profiles(counts, token, public, limit, deadline, queue, checkpoint):
             page=high if high and rec.get('back',False) else low
             rec['last']=int(time.time())
             group=xml(f'thing?id={gid}&comments=1&pagesize=100&page={page}').find('item/comments')
-            if group is None or integer(group.get('page'),page)!=page: continue
+            if group is None or integer(group.get('page'),page)!=page:
+                queue.profile_issues.add(gid)
+                continue
             try:
                 total,_,notes=read_page(group,page)
             except ValueError:
+                queue.profile_issues.add(gid)
                 continue
             last=max(1,(total+PAGE-1)//PAGE)
             if high is None: high=last
@@ -319,7 +323,8 @@ def profiles(counts, token, public, limit, deadline, queue, checkpoint):
             if calls%25==0:
                 save()
                 checkpoint()
-    except (OSError,ValueError,ET.ParseError):
+    except (OSError,ValueError,ET.ParseError) as exc:
+        queue.profile_code=getattr(exc,'code',None)
         queue.paused=True
         print('Profile lookups paused, keeping confirmed countries',flush=True)
     finally:
@@ -385,6 +390,10 @@ def sync(token, budget=None):
     if last.get('started'):
         snapshot=dict(started=last['started'],ended=prior.get('updated'),
                       partial=bool(prior.get('running') or prior.get('suspended') or last.get('http') or last.get('failed')))
+        for key in ('http','failed','paused','failureType','profileCode','profileIssues','errorPhase','retryAt','failureCode'):
+            if last.get(key): snapshot[key]=last[key]
+        snapshot['errorGames']=[int(k) for k,r in prior.get('games',{}).items() if r.get('state')=='error']
+        if prior.get('running') and not prior.get('suspended'): snapshot['unfinished']=True
         if 'tally' in last:
             snapshot['tally']=last['tally']
         else:
@@ -402,6 +411,7 @@ def sync(token, budget=None):
     def checkpoint(running=True):
         queue.save()
         tally.update(authors=queue.new_authors,profiles=queue.processed)
+        progress.update(profileIssues=sorted(queue.profile_issues),profileCode=getattr(queue,'profile_code',None))
         progress.update(seconds=int(time.monotonic()-started),startVotes=start_votes,
                         paused=getattr(queue,'paused',False),pending=len(queue.pending),checked=len(queue.checked),startChecked=start_count,
                         identified=len(queue.checked.keys()|queue.pending.keys()))
@@ -471,10 +481,15 @@ def sync(token, budget=None):
     except StopTurn:
         pass
     except BGGStop as hold:
-        progress.update(http=hold.code,retryAt=hold.until)
+        progress.update(http=hold.code,retryAt=hold.until,errorPhase=progress['phase'])
         print('BGG requested stop, HTTP',hold.code,flush=True)
-    except Exception:
-        progress['failed']=True
+    except Exception as exc:
+        progress.update(failed=True,errorPhase=progress['phase'])
+        if isinstance(exc,RuntimeError) and str(exc).startswith('BGG returned HTTP '):
+            progress.update(failureType='http',failureCode=integer(str(exc).split()[-1],0))
+        elif str(exc)=='BGG unavailable':progress['failureType']='unavailable'
+        elif isinstance(exc,subprocess.CalledProcessError) or str(exc)=='Unable to publish ratings':progress['failureType']='publish'
+        else:progress['failureType']='other'
         raise
     finally:
         calls_left=None
