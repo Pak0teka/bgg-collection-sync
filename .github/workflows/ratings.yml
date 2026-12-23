@@ -1,50 +1,15 @@
-name: Sync PAKOTECA ratings
+name: PAKOTECA ratings paused
 on:
   push:
     branches: [main]
-    paths:
-      - 'sync_ratings.py'
-      - '.github/workflows/ratings.yml'
+    paths: ['.github/workflows/ratings.yml']
   workflow_dispatch:
-  schedule:
-    - cron: '12 1,4,7,10,13,16,19,22 * * *'
-    - cron: '39 9 * * *'
 concurrency:
   group: pakoteca-ratings
-  cancel-in-progress: false
-permissions:
-  contents: write
+  cancel-in-progress: true
+permissions: {}
 jobs:
-  ratings:
+  paused:
     runs-on: ubuntu-latest
-    timeout-minutes: 355
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: main
-      - uses: actions/setup-python@v5
-        with:
-          python-version: '3.12'
-      - name: Choose initial import or daily maintenance
-        id: plan
-        env:
-          SCHEDULE: ${{ github.event.schedule }}
-        run: |
-          python - <<'PY'
-          import json, os
-          from pathlib import Path
-          marker = Path("reader-v2/maintenance.json")
-          daily = marker.is_file()
-          schedule = os.environ.get("SCHEDULE", "")
-          enabled = not schedule or (schedule == "39 9 * * *") == daily
-          print("Daily maintenance:", daily, "Run sync:", enabled)
-          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
-              print("enabled=" + str(enabled).lower(), file=out)
-          PY
-      - if: steps.plan.outputs.enabled == 'true'
-        run: python -m pip install cryptography==46.0.3
-      - name: Save encrypted comment batches and aggregate votes
-        if: steps.plan.outputs.enabled == 'true'
-        env:
-          BGG_TOKEN: ${{ secrets.BGG_TOKEN }}
-        run: python -u sync_ratings.py
+      - run: echo "Rating and country imports suspended. No BGG requests."
