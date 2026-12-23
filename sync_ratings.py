@@ -109,7 +109,7 @@ def publish():
             if not subprocess.run(["git","push","origin","HEAD:main"]).returncode: return
         raise RuntimeError("Unable to publish ratings")
 
-def report(counts, errors, running):
+def report(counts, errors, running, progress):
     games = {}
     for gid, size in counts.items():
         doc = manifest(gid)
@@ -119,15 +119,77 @@ def report(counts, errors, running):
                           votes=row.get('votes',0), total=row.get('total',size),
                           comments=row.get('comments',0), updated=row.get('updated'),
                           refreshing=bool(active and done), recent=doc.get('recent'))
-    (ROOT/'status.json').write_text(json.dumps(dict(games=games, updated=stamp(), running=running),separators=(',',':')))
+    (ROOT/'status.json').write_text(json.dumps(dict(games=games, updated=stamp(), running=running, progress=progress),separators=(',',':')))
 
-def profiles(counts, token, public, limit, deadline):
-    import hmac
+class AuthorQueue:
+    """Encrypted, append-only batches. A token change falls back to XML discovery."""
+    def __init__(self, token):
+        import hmac
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+        from cryptography.exceptions import InvalidTag
+        self.path=ROOT/'profiles.json'
+        self.state=json.loads(self.path.read_text()) if self.path.exists() else dict(blocks=[],games={},checked={})
+        self.checked=self.state['checked']
+        self.cipher=AESGCM(hmac.digest(token.encode(),b'pakoteca-author-spool-v1','sha256'))
+        self.identity=lambda name:hmac.new(token.encode(),b'pakoteca-country-v1:'+name.casefold().encode(),'sha256').hexdigest()[:32]
+        self.pending={}
+        self.buffer=[]
+        self.batches={}
+        try:
+            for tag in self.state.get('queue',[]):
+                raw=(ROOT/(tag+'.bin')).read_bytes()
+                names=json.loads(self.cipher.decrypt(raw[:12],raw[12:],tag.encode()))
+                self.batches[tag]=[self.identity(name) for name in names]
+                for name in names:
+                    if not self.known(name):
+                        self.pending[self.identity(name)]=name
+        except (InvalidTag,FileNotFoundError):
+            self.pending.clear()
+            self.batches.clear()
+            self.state['games']={}
+            self.state['rescan']=True
+
+    def known(self,name):
+        return time.time()-self.checked.get(self.identity(name),0)<180*86400
+
+    def add(self,notes):
+        for note in notes:
+            name=note['user'].strip()
+            if name and not self.known(name):
+                key=self.identity(name)
+                if key not in self.pending:
+                    self.pending[key]=name
+                    self.buffer.append(name)
+
+    def save(self):
+        if self.buffer:
+            tag='authors-'+os.urandom(12).hex()
+            nonce=os.urandom(12)
+            data=json.dumps(self.buffer).encode()
+            (ROOT/(tag+'.bin')).write_bytes(nonce+self.cipher.encrypt(nonce,data,tag.encode()))
+            self.batches[tag]=[self.identity(name) for name in self.buffer]
+            self.buffer.clear()
+        for tag,keys in list(self.batches.items()):
+            if not any(k in self.pending for k in keys):
+                (ROOT/(tag+'.bin')).unlink(missing_ok=True)
+                del self.batches[tag]
+        self.state['queue']=list(self.batches)
+        self.path.write_text(json.dumps(self.state,separators=(',',':')))
+        (ROOT/'people.json').write_text(json.dumps(dict(blocks=self.state['blocks'],count=len(self.checked),updated=stamp()),separators=(',',':')))
+
+    def remaining(self,counts):
+        return sum(1 for gid in counts if not self.done(gid))
+
+    def done(self,gid):
+        row=manifest(gid).get('complete')
+        if not row:return False
+        rec=self.state['games'].get(str(gid),{})
+        return not row['comments'] or (rec.get('done') and rec.get('generation')==row['generation'])
+
+def profiles(counts, token, public, limit, deadline, queue, checkpoint):
     from urllib.parse import urlencode
-    # Public progress uses opaque keys. Usernames and countries stay encrypted.
-    path=ROOT/'profiles.json'
-    state=json.loads(path.read_text()) if path.exists() else {'blocks':[], 'games':{},'checked':{}}
-    checked=state['checked']
+    state=queue.state
+    checked=queue.checked
     changes=[]
     calls=0
     def xml(path):
@@ -144,33 +206,38 @@ def profiles(counts, token, public, limit, deadline):
             raise
     def save():
         if changes:
-            key=int(time.time()*1000)
+            key=max(int(time.time()*1000),max(state['blocks'],default=0)+1)
             payload=dict(updated=stamp(),block=key,profiles=changes)
             (ROOT/f'people-{key}.json').write_text(json.dumps(encrypt(payload,public,b'pakoteca-profiles-v1'),separators=(',',':')))
             state['blocks'].append(key)
             changes.clear()
-        path.write_text(json.dumps(state,separators=(',',':')))
-        (ROOT/'people.json').write_text(json.dumps({'blocks':state['blocks'],'count':len(checked),'updated':stamp()},separators=(',',':')))
+        queue.save()
     def ready():
         return calls<limit and time.monotonic()<deadline
     def lookup(name):
-        key=hmac.new(token.encode(),b'pakoteca-country-v1:'+name.casefold().encode(),'sha256').hexdigest()[:32]
-        if time.time()-checked.get(key,0)<180*86400: return True
-        if not ready(): return False
         try:
             profile=xml('user?'+urlencode({'name':name}))
         except urllib.error.HTTPError as error:
-            if error.code==404: return True
-            raise
-        if profile.tag!='user' or not profile.get('id') or profile.get('name','').casefold()!=name.casefold():
-            return True
-        field=profile.find('country')
-        if field is None: return True
-        changes.append([name,field.get('value','').strip()[:100]])
-        checked[key]=int(time.time())
-        return True
-    # Walk comment pages from both ends. Inactive and hidden profiles must not
-    # prevent checking the remaining authors on the page.
+            if error.code!=404: raise
+            profile=None
+        country=''
+        if profile is not None:
+            if profile.tag!='user': raise ValueError('Profile response unavailable')
+            if profile.get('id') and profile.get('name','').casefold()==name.casefold():
+                field=profile.find('country')
+                if field is not None:country=field.get('value','').strip()[:100]
+        changes.append([name,country])
+        checked[queue.identity(name)]=int(time.time())
+    def drain():
+        for key in list(queue.pending):
+            if not ready():break
+            lookup(queue.pending[key])
+            del queue.pending[key]
+            if len(changes)>=50:
+                save()
+                checkpoint()
+    # Previously encrypted snapshots cannot be decrypted by the public runner.
+    # Scan only their comment pages, once, then persist unique names for resumption.
     completed={gid:manifest(gid).get('complete',{}) for gid in counts}
     candidates=[gid for gid,row in completed.items() if row.get('comments',0)]
     def priority(gid):
@@ -179,7 +246,9 @@ def profiles(counts, token, public, limit, deadline):
         return (0 if changed else 1 if not rec and gid in (167791,102681,449774) else 2,
                 rec.get('last',0),counts[gid])
     try:
-        for gid in sorted(candidates,key=priority):
+        drain()
+        candidates=sorted(candidates,key=priority)
+        for gid in candidates:
             if not ready(): break
             rec=state['games'].setdefault(str(gid),{})
             generation=completed[gid]['generation']
@@ -204,18 +273,19 @@ def profiles(counts, token, public, limit, deadline):
             if high is None: high=last
             elif high>last: high=last
             rec['high']=high
-            for note in notes:
-                if note['user'] and not lookup(note['user']): break
+            queue.add(notes)
+            if rec.get('back',False):
+                high=min(high,page-1)
             else:
-                if rec.get('back',False):
-                    high=min(high,page-1)
-                else:
-                    low+=1
-                rec.update(low=low,high=high,done=low>high,back=not rec.get('back',False))
-            if len(changes)>=50:
+                low+=1
+            rec.update(low=low,high=high,done=low>high,back=not rec.get('back',False))
+            if not rec.get('done'): candidates.append(gid)
+            drain()
+            if calls%25==0:
                 save()
-                publish()
+                checkpoint()
     except (OSError,ValueError,ET.ParseError):
+        queue.paused=True
         print('Profile lookups paused, keeping confirmed countries',flush=True)
     finally:
         save()
@@ -253,33 +323,47 @@ def plan(counts):
     yield from new[20:]
     yield from batches(refresh)
 
-def sync(token, budget=1500):
+def sync(token, budget=None):
     ROOT.mkdir(exist_ok=True)
     public = Path("pakoteca-history-public.pem").read_text()
     games = json.loads(Path("collection.json").read_text())["games"]
     counts = {int(g["id"]):integer((g.get("public") or {}).get("usersrated"),0) for g in games}
-    deadline=time.monotonic()+3*3600
+    marker=ROOT/'maintenance.json'
+    daily=marker.exists()
+    started=time.monotonic()
+    deadline=started+(10800 if daily else 20400)
+    if budget is None:budget=1500 if daily else 4000
+    queue=AuthorQueue(token)
     requests=0
     errors=set()
+    progress=dict(started=stamp(),phase='profiles',continuous=not daily)
+    start_count=len(queue.checked)
+    start_votes=0
+    for gid in counts:
+        doc=manifest(gid)
+        start_votes+=(doc.get('complete') or doc.get('building') or {}).get('votes',0)
     def checkpoint(running=True):
-        report(counts,errors,running)
+        queue.save()
+        progress.update(seconds=int(time.monotonic()-started),startVotes=start_votes,
+                        paused=getattr(queue,'paused',False),pending=len(queue.pending),checked=len(queue.checked),startChecked=start_count,
+                        identified=len(queue.checked.keys()|queue.pending.keys()))
+        report(counts,errors,running,progress)
         publish()
     checkpoint()
     try:
+        # Keep a share for countries, then give any idle time to the other queue.
         if token and budget>1:
-            daily=(ROOT/'maintenance.json').exists()
             cap=300 if daily else 90
-            if daily and not any(True for _ in plan(counts)):
-                cap=budget-1
-            profile_deadline=min(deadline,time.monotonic()+(3600 if daily else 900)) if cap!=budget-1 else deadline
-            requests+=profiles(counts,token,public,min(cap,budget-1),profile_deadline)
+            requests+=profiles(counts,token,public,min(cap,budget-1),
+                               min(deadline,time.monotonic()+(3600 if daily else 900)),queue,checkpoint)
             checkpoint()
+        progress['phase']='ratings'
         for first,batch in plan(counts):
             if time.monotonic()>=deadline or requests>=budget: break
             states={}
             for gid in batch:
                 index=manifest(gid)
-                data=index.get('building') or dict(page=0,generation=int(time.time()),parts=[],reference=counts[gid],comments=0,votes=0)
+                data=index.get('building') or dict(page=0,tracked=True,generation=int(time.time()),parts=[],reference=counts[gid],comments=0,votes=0)
                 states[gid]=(index,data,[0]*10,[])
             page=first
             try:
@@ -299,6 +383,9 @@ def sync(token, budget=1500):
                         data["votes"]+=sum(votes)
                         for i,n in enumerate(votes): bins[i]+=n
                         notes.extend(texts)
+                        queue.add(texts)
+                        if data.get("tracked") and page*PAGE>=total:
+                            queue.state["games"][str(gid)]=dict(done=True,generation=data["generation"],last=int(time.time()))
                         if page*PAGE>=total:
                             flush(gid,states.pop(gid),public)
                     if page%25==0 and states:
@@ -311,7 +398,17 @@ def sync(token, budget=1500):
             finally:
                 for gid,state in states.items(): flush(gid,state,public)
             checkpoint()
+        progress['phase']='profiles'
+        if token and not getattr(queue,'paused',False) and requests<budget and time.monotonic()<deadline:
+            checkpoint()
+            requests+=profiles(counts,token,public,budget-requests,deadline,queue,checkpoint)
+        left=queue.remaining(counts)
+        progress['unscanned']=left
+        if not daily and counts and not left and not queue.pending:
+            marker.write_text(json.dumps(dict(completed=stamp())))
+            progress['continuous']=False
     finally:
+        progress['phase']='waiting'
         checkpoint(False)
     print(f"Saved ratings after {requests} calls",flush=True)
 

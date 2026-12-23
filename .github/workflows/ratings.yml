@@ -7,7 +7,7 @@ on:
       - '.github/workflows/ratings.yml'
   workflow_dispatch:
   schedule:
-    - cron: '12 1,7,13,19 * * *'
+    - cron: '12 1,4,7,10,13,16,19,22 * * *'
     - cron: '39 9 * * *'
 concurrency:
   group: pakoteca-ratings
@@ -17,7 +17,7 @@ permissions:
 jobs:
   ratings:
     runs-on: ubuntu-latest
-    timeout-minutes: 210
+    timeout-minutes: 355
     steps:
       - uses: actions/checkout@v4
         with:
@@ -47,15 +47,4 @@ jobs:
         if: steps.plan.outputs.enabled == 'true'
         env:
           BGG_TOKEN: ${{ secrets.BGG_TOKEN }}
-        run: |
-          python -u sync_ratings.py
-          python - <<'PY'
-          import json
-          from pathlib import Path
-          from sync_ratings import manifest, publish, stamp
-          marker = Path("reader-v2/maintenance.json")
-          games = json.loads(Path("collection.json").read_text())["games"]
-          if not marker.exists() and games and all(manifest(int(g["id"])).get("complete") for g in games):
-              marker.write_text(json.dumps({"completed": stamp()}))
-              publish()
-          PY
+        run: python -u sync_ratings.py
