@@ -66,7 +66,7 @@ def read_page(group, page):
         text = unescape(row.get("value", "")).strip()
         if text:
             notes.append({"user": row.get("username", ""), "text": text, "note": rating,
-                          "comment_tstamp": row.get("comment_tstamp", ""), "country": row.get("isocountry", "")})
+                          "country": ""})
     return total, bins, notes
 
 def manifest(gid):
@@ -157,7 +157,11 @@ def profiles(counts, token, public, limit, deadline):
         key=hmac.new(token.encode(),b'pakoteca-country-v1:'+name.casefold().encode(),'sha256').hexdigest()[:32]
         if time.time()-checked.get(key,0)<180*86400: return True
         if not ready(): return False
-        profile=xml('user?'+urlencode({'name':name}))
+        try:
+            profile=xml('user?'+urlencode({'name':name}))
+        except urllib.error.HTTPError as error:
+            if error.code==404: return True
+            raise
         if profile.tag!='user' or not profile.get('id') or profile.get('name','').casefold()!=name.casefold():
             return True
         field=profile.find('country')
@@ -165,29 +169,50 @@ def profiles(counts, token, public, limit, deadline):
         changes.append([name,field.get('value','').strip()[:100]])
         checked[key]=int(time.time())
         return True
-    candidates=[gid for gid in counts if manifest(gid).get('complete',{}).get('comments',0)]
+    # Walk comment pages from both ends. Inactive and hidden profiles must not
+    # prevent checking the remaining authors on the page.
+    completed={gid:manifest(gid).get('complete',{}) for gid in counts}
+    candidates=[gid for gid,row in completed.items() if row.get('comments',0)]
     def priority(gid):
         rec=state['games'].get(str(gid),{})
-        return (0 if gid==167791 and not rec.get('done') else 1,rec.get('last',0),counts[gid])
+        changed=bool(rec and rec.get('generation')!=completed[gid]['generation'])
+        return (0 if changed else 1 if not rec and gid in (167791,102681,449774) else 2,
+                rec.get('last',0),counts[gid])
     try:
         for gid in sorted(candidates,key=priority):
             if not ready(): break
-            rec=state['games'].setdefault(str(gid),{'page':1})
-            if rec.get('done') and time.time()-rec['last']<90*86400: continue
-            if rec.get('done'): rec.update(page=1,done=False)
-            page=rec['page']
-            mode='ratingcomments' if gid==167791 else 'comments'
-            group=xml(f'thing?id={gid}&{mode}=1&pagesize=100&page={page}').find('item/comments')
-            if group is None or integer(group.get('page'),page)!=page: continue
-            total,_,notes=read_page(group,page)
+            rec=state['games'].setdefault(str(gid),{})
+            generation=completed[gid]['generation']
+            if rec.get('generation')!=generation:
+                rec.clear()
+                rec.update(generation=generation)
+            if rec.get('done'):
+                if time.time()-rec['last']<90*86400: continue
+                rec.clear()
+                rec.update(generation=generation)
+            low=rec.get('low',1)
+            high=rec.get('high')
+            page=high if high and rec.get('back',False) else low
             rec['last']=int(time.time())
-            start=calls
+            group=xml(f'thing?id={gid}&comments=1&pagesize=100&page={page}').find('item/comments')
+            if group is None or integer(group.get('page'),page)!=page: continue
+            try:
+                total,_,notes=read_page(group,page)
+            except ValueError:
+                continue
+            last=max(1,(total+PAGE-1)//PAGE)
+            if high is None: high=last
+            elif high>last: high=last
+            rec['high']=high
             for note in notes:
-                if gid==167791 and calls-start>=max(40,limit//2): break
                 if note['user'] and not lookup(note['user']): break
             else:
-                rec.update(page=page+1,done=page*100>=total)
-            if gid==167791 and changes:
+                if rec.get('back',False):
+                    high=min(high,page-1)
+                else:
+                    low+=1
+                rec.update(low=low,high=high,done=low>high,back=not rec.get('back',False))
+            if len(changes)>=50:
                 save()
                 publish()
     except (OSError,ValueError,ET.ParseError):
@@ -242,8 +267,12 @@ def sync(token, budget=1500):
     checkpoint()
     try:
         if token and budget>1:
-            cap=300 if (ROOT/'maintenance.json').exists() else 70
-            requests+=profiles(counts,token,public,min(cap,budget-1),deadline)
+            daily=(ROOT/'maintenance.json').exists()
+            cap=300 if daily else 90
+            if daily and not any(True for _ in plan(counts)):
+                cap=budget-1
+            profile_deadline=min(deadline,time.monotonic()+(3600 if daily else 900)) if cap!=budget-1 else deadline
+            requests+=profiles(counts,token,public,min(cap,budget-1),profile_deadline)
             checkpoint()
         for first,batch in plan(counts):
             if time.monotonic()>=deadline or requests>=budget: break
