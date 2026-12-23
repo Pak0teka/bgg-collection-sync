@@ -66,7 +66,7 @@ def read_page(group, page):
         text = unescape(row.get("value", "")).strip()
         if text:
             notes.append({"user": row.get("username", ""), "text": text, "note": rating,
-                          "date": row.get("date", ""), "country": row.get("isocountry", "")})
+                          "comment_tstamp": row.get("comment_tstamp", ""), "country": row.get("isocountry", "")})
     return total, bins, notes
 
 def manifest(gid):
@@ -121,45 +121,80 @@ def report(counts, errors, running):
                           refreshing=bool(active and done), recent=doc.get('recent'))
     (ROOT/'status.json').write_text(json.dumps(dict(games=games, updated=stamp(), running=running),separators=(',',':')))
 
-def recent(gid, public):
-    # The public recent feed is supplemental. Never forward the XML credential.
-    url=f'https://api.geekdo.com/api/collections?objecttype=thing&objectid={gid}&comment=1&sort=comment_tstamp'
-    time.sleep(5.3)
-    with urllib.request.urlopen(urllib.request.Request(url,headers={'Accept':'application/json','User-Agent':'PAKOTECA/2.0'}),timeout=24) as res:
-        source=json.load(res)
-    doc=manifest(gid)
-    rows=source['items']
-    if not isinstance(rows,list) or (not rows and int(source['config']['numitems'])):
-        raise ValueError()
-    import hashlib
-    seen=doc.get('seen',[])
-    notes=[]
-    keys=[]
-    for item in rows:
+def profiles(counts, token, public, limit, deadline):
+    import hmac
+    from urllib.parse import urlencode
+    # Public progress uses opaque keys. Usernames and countries stay encrypted.
+    path=ROOT/'profiles.json'
+    state=json.loads(path.read_text()) if path.exists() else {'blocks':[], 'games':{},'checked':{}}
+    checked=state['checked']
+    changes=[]
+    calls=0
+    def xml(path):
+        nonlocal calls
+        time.sleep(5.5)
+        calls+=1
+        req=urllib.request.Request('https://boardgamegeek.com/xmlapi2/'+path,headers={'User-Agent':'PAKOTECA/2.0','Authorization':'Bearer '+token})
         try:
-            rating=float(item.get('rating') or 0)
-        except (ValueError,TypeError):
-            continue
-        user=item.get('user') or {}
-        text=(((item.get('textfield') or {}).get('comment') or {}).get('value') or '').strip()
-        if not (1<=rating<=10 and text and user.get('username')):
-            continue
-        iso=user.get('isocountry') or ('ES' if user.get('country') in ('Spain','España') else '')
-        row=dict(user=user['username'],text=text,note=rating,country=iso.upper(),date=item.get('comment_tstamp') or '')
-        key=hashlib.sha256(json.dumps(row,sort_keys=True).encode()).hexdigest()
-        keys.append(key)
-        if key not in seen:
-            notes.append(row)
-    if notes:
-        gen=int(time.time())*1000
-        payload=dict(updated=stamp(),gameId=gid,generation=gen,page=1,comments=notes,bins=[0]*10)
-        (ROOT/f'{gid}-{gen}-1.json').write_text(json.dumps(encrypt(payload,public,CONTEXT),separators=(',',':')))
-        doc.setdefault('changes',[]).append(gen)
-        while len(doc['changes'])>40:
-            oldest=doc['changes'].pop(0)
-            (ROOT/f'{gid}-{oldest}-1.json').unlink(missing_ok=True)
-    doc.update(seen=keys,recent=stamp())
-    (ROOT/f'{gid}.json').write_text(json.dumps(doc,separators=(',',':')))
+            with urllib.request.urlopen(req,timeout=25) as r:
+                return ET.fromstring(r.read())
+        except urllib.error.HTTPError as error:
+            if error.code==429:
+                time.sleep(min(300,integer(error.headers.get('Retry-After'),60)))
+            raise
+    def save():
+        if changes:
+            key=int(time.time()*1000)
+            payload=dict(updated=stamp(),block=key,profiles=changes)
+            (ROOT/f'people-{key}.json').write_text(json.dumps(encrypt(payload,public,b'pakoteca-profiles-v1'),separators=(',',':')))
+            state['blocks'].append(key)
+            changes.clear()
+        path.write_text(json.dumps(state,separators=(',',':')))
+        (ROOT/'people.json').write_text(json.dumps({'blocks':state['blocks'],'count':len(checked),'updated':stamp()},separators=(',',':')))
+    def ready():
+        return calls<limit and time.monotonic()<deadline
+    def lookup(name):
+        key=hmac.new(token.encode(),b'pakoteca-country-v1:'+name.casefold().encode(),'sha256').hexdigest()[:32]
+        if time.time()-checked.get(key,0)<180*86400: return True
+        if not ready(): return False
+        profile=xml('user?'+urlencode({'name':name}))
+        if profile.tag!='user' or not profile.get('id') or profile.get('name','').casefold()!=name.casefold():
+            return True
+        field=profile.find('country')
+        if field is None: return True
+        changes.append([name,field.get('value','').strip()[:100]])
+        checked[key]=int(time.time())
+        return True
+    candidates=[gid for gid in counts if manifest(gid).get('complete',{}).get('comments',0)]
+    def priority(gid):
+        rec=state['games'].get(str(gid),{})
+        return (0 if gid==167791 and not rec.get('done') else 1,rec.get('last',0),counts[gid])
+    try:
+        for gid in sorted(candidates,key=priority):
+            if not ready(): break
+            rec=state['games'].setdefault(str(gid),{'page':1})
+            if rec.get('done') and time.time()-rec['last']<90*86400: continue
+            if rec.get('done'): rec.update(page=1,done=False)
+            page=rec['page']
+            mode='ratingcomments' if gid==167791 else 'comments'
+            group=xml(f'thing?id={gid}&{mode}=1&pagesize=100&page={page}').find('item/comments')
+            if group is None or integer(group.get('page'),page)!=page: continue
+            total,_,notes=read_page(group,page)
+            rec['last']=int(time.time())
+            start=calls
+            for note in notes:
+                if gid==167791 and calls-start>=max(40,limit//2): break
+                if note['user'] and not lookup(note['user']): break
+            else:
+                rec.update(page=page+1,done=page*100>=total)
+            if gid==167791 and changes:
+                save()
+                publish()
+    except (OSError,ValueError,ET.ParseError):
+        print('Profile lookups paused, keeping confirmed countries',flush=True)
+    finally:
+        save()
+    return calls
 
 def age(stamp_value):
     return (datetime.now(timezone.utc)-datetime.fromisoformat(stamp_value)).days if stamp_value else 99999
@@ -206,29 +241,10 @@ def sync(token, budget=1500):
         publish()
     checkpoint()
     try:
-        # Scan the newest page only, cycling older checks and the two initial examples.
-        if token:
-            candidates=sorted(counts,key=lambda i:(i not in (449774,167791),manifest(i).get('recent',''),counts[i]))
-            for pos,gid in enumerate(candidates[:2]):
-                if time.monotonic()>=deadline or requests>=budget: break
-                if age(manifest(gid).get('recent'))<1: continue
-                requests+=1
-                try:
-                    recent(gid,public)
-                    if pos==1: checkpoint()
-                except (OSError,ValueError,KeyError,AttributeError,TypeError):
-                    print("Recent feed unavailable, continuing XML snapshots",flush=True)
-                    if pos>=1: break
+        if token and budget>1:
+            cap=300 if (ROOT/'maintenance.json').exists() else 70
+            requests+=profiles(counts,token,public,min(cap,budget-1),deadline)
             checkpoint()
-            if not any(True for _ in plan(counts)):
-                for gid in candidates[2:]:
-                    if time.monotonic()>=deadline or requests>=budget: break
-                    if age(manifest(gid).get("recent"))<1: continue
-                    requests+=1
-                    try: recent(gid,public)
-                    except (OSError,ValueError,KeyError,AttributeError,TypeError): break
-                    if requests%25==0: checkpoint()
-        extended=False
         for first,batch in plan(counts):
             if time.monotonic()>=deadline or requests>=budget: break
             states={}
@@ -266,17 +282,6 @@ def sync(token, budget=1500):
             finally:
                 for gid,state in states.items(): flush(gid,state,public)
             checkpoint()
-            if token and not extended:
-                extended=True
-                for gid in candidates[2:60]:
-                    if time.monotonic()>=deadline or requests>=budget: break
-                    if age(manifest(gid).get('recent'))<1: continue
-                    requests+=1
-                    try:
-                        recent(gid,public)
-                    except (OSError,ValueError,KeyError,AttributeError,TypeError):
-                        break
-                checkpoint()
     finally:
         checkpoint(False)
     print(f"Saved ratings after {requests} calls",flush=True)
