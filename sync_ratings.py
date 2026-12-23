@@ -160,6 +160,8 @@ class AuthorQueue:
         self.path=ROOT/'profiles.json'
         self.state=json.loads(self.path.read_text()) if self.path.exists() else dict(blocks=[],games={},checked={})
         self.checked=self.state['checked']
+        self.processed=0
+        self.new_authors=0
         self.cipher=AESGCM(hmac.digest(token.encode(),b'pakoteca-author-spool-v1','sha256'))
         self.identity=lambda name:hmac.new(token.encode(),b'pakoteca-country-v1:'+name.casefold().encode(),'sha256').hexdigest()[:32]
         self.pending={}
@@ -190,6 +192,7 @@ class AuthorQueue:
                 if key not in self.pending:
                     self.pending[key]=name
                     self.buffer.append(name)
+                    if key not in self.checked: self.new_authors+=1
 
     def save(self):
         if self.buffer:
@@ -256,6 +259,7 @@ def profiles(counts, token, public, limit, deadline, queue, checkpoint):
             if profile.get('id') and profile.get('name','').casefold()==name.casefold():
                 field=profile.find('country')
                 if field is not None:country=field.get('value','').strip()[:100]
+        queue.processed+=1
         changes.append([name,country])
         checked[queue.identity(name)]=int(time.time())
     def drain():
@@ -365,7 +369,8 @@ def sync(token, budget=None):
     global calls_left,stop_at
     duration=window(datetime.now(timezone.utc),daily) if budget is None else 12600
     previous=ROOT/'status.json'
-    last=json.loads(previous.read_text()).get('progress',{}) if previous.exists() else {}
+    prior=json.loads(previous.read_text()) if previous.exists() else {}
+    last=prior.get('progress',{})
     if not duration or last.get('retryAt',0)>time.time() or last.get('http') in (401,403):
         print('Protected interval or authorization hold. No BGG requests.')
         return
@@ -376,6 +381,19 @@ def sync(token, budget=None):
     requests=0
     errors=set()
     progress=dict(started=stamp(),phase='profiles',continuous=not daily)
+    # Retain exactly one closed turn, never a nested chain of previous reports.
+    if last.get('started'):
+        snapshot=dict(started=last['started'],ended=prior.get('updated'),
+                      partial=bool(prior.get('running') or prior.get('suspended') or last.get('http') or last.get('failed')))
+        if 'tally' in last:
+            snapshot['tally']=last['tally']
+        else:
+            rows=prior.get('games',{}).values()
+            snapshot['totals']=dict(games=sum(r.get('state')=='complete' for r in rows),
+                votes=sum(r.get('votes',0) for r in rows),comments=sum(r.get('comments',0) for r in rows),
+                authors=last.get('identified'),profiles=last.get('checked'))
+        progress['previous']=snapshot
+    tally=progress['tally']=dict(games=0,votes=0,comments=0,authors=0,profiles=0)
     start_count=len(queue.checked)
     start_votes=0
     for gid in counts:
@@ -383,6 +401,7 @@ def sync(token, budget=None):
         start_votes+=(doc.get('complete') or doc.get('building') or {}).get('votes',0)
     def checkpoint(running=True):
         queue.save()
+        tally.update(authors=queue.new_authors,profiles=queue.processed)
         progress.update(seconds=int(time.monotonic()-started),startVotes=start_votes,
                         paused=getattr(queue,'paused',False),pending=len(queue.pending),checked=len(queue.checked),startChecked=start_count,
                         identified=len(queue.checked.keys()|queue.pending.keys()))
@@ -418,6 +437,9 @@ def sync(token, budget=None):
                             flush(gid,states.pop(gid),public)
                             continue
                         data.update(page=page,total=total,dirty=True)
+                        tally['comments']+=len(texts)
+                        tally['votes']+=sum(votes)
+                        if page*PAGE>=total: tally['games']+=1
                         data["comments"]+=len(texts)
                         data["votes"]+=sum(votes)
                         for i,n in enumerate(votes): bins[i]+=n
@@ -451,6 +473,9 @@ def sync(token, budget=None):
     except BGGStop as hold:
         progress.update(http=hold.code,retryAt=hold.until)
         print('BGG requested stop, HTTP',hold.code,flush=True)
+    except Exception:
+        progress['failed']=True
+        raise
     finally:
         calls_left=None
         progress['phase']='waiting'
