@@ -17,11 +17,41 @@ CONTEXT = b"pakoteca-ratings-v2"
 def stamp():
     return datetime.now(timezone.utc).isoformat()
 
+class StopTurn(Exception):
+    pass
+
+class BGGStop(Exception):
+    def __init__(self,error):
+        from email.utils import parsedate_to_datetime
+        self.code=error.code
+        retry=(error.headers or {}).get('Retry-After','')
+        try:
+            until=time.time()+int(retry)
+        except ValueError:
+            try: until=parsedate_to_datetime(retry).timestamp()
+            except (TypeError,ValueError,OverflowError): until=0
+        self.until=int(max(time.time()+3600,until))
+
+calls_left=None
+stop_at=None
+def wait_for_request(delay):
+    global calls_left
+    if calls_left is not None:
+        if calls_left<=0 or time.monotonic()+delay>=stop_at: raise StopTurn()
+        calls_left-=1
+    time.sleep(delay)
+
+def window(now,daily):
+    # Protect the separate collection task at 05:23 UTC, even on delayed runs.
+    seconds=now.hour*3600+now.minute*60+now.second
+    if 16200<=seconds<24420:return 0
+    return min(7200 if daily else 12600,(16200-seconds)%86400)
+
 def fetch(ids, page, token):
     url = ("https://boardgamegeek.com/xmlapi2/thing?ratingcomments=1&pagesize=100"
            f"&page={page}&id=" + ",".join(map(str, ids)))
-    for delay in (5.3, 15, 40, 80):
-        time.sleep(delay)
+    for delay in (10, 30, 90):
+        wait_for_request(delay)
         try:
             request = urllib.request.Request(url, headers={"Authorization": "Bearer " + token,
                                                          "User-Agent": "PAKOTECA/2.0"})
@@ -40,10 +70,10 @@ def fetch(ids, page, token):
             if result:
                 return result
         except urllib.error.HTTPError as error:
-            if error.code not in (429, 500, 502, 503, 504):
+            if error.code in (401,403,429) or (error.headers or {}).get('Retry-After'):
+                raise BGGStop(error) from None
+            if error.code not in (500, 502, 503, 504):
                 raise RuntimeError(f"BGG returned HTTP {error.code}") from None
-            if error.code == 429:
-                time.sleep(min(300, integer(error.headers.get("Retry-After"), 60)))
         except (urllib.error.URLError, TimeoutError, ET.ParseError):
             pass
     raise RuntimeError("BGG unavailable")
@@ -194,15 +224,15 @@ def profiles(counts, token, public, limit, deadline, queue, checkpoint):
     calls=0
     def xml(path):
         nonlocal calls
-        time.sleep(5.5)
+        wait_for_request(10)
         calls+=1
         req=urllib.request.Request('https://boardgamegeek.com/xmlapi2/'+path,headers={'User-Agent':'PAKOTECA/2.0','Authorization':'Bearer '+token})
         try:
             with urllib.request.urlopen(req,timeout=25) as r:
                 return ET.fromstring(r.read())
         except urllib.error.HTTPError as error:
-            if error.code==429:
-                time.sleep(min(300,integer(error.headers.get('Retry-After'),60)))
+            if error.code in (401,403,429) or (error.headers or {}).get('Retry-After'):
+                raise BGGStop(error) from None
             raise
     def save():
         if changes:
@@ -233,7 +263,8 @@ def profiles(counts, token, public, limit, deadline, queue, checkpoint):
             if not ready():break
             lookup(queue.pending[key])
             del queue.pending[key]
-            if len(changes)>=50:
+            if len(changes)>=50 or (calls==5 and not state.get("firstResume")):
+                state["firstResume"]=True
                 save()
                 checkpoint()
     # Previously encrypted snapshots cannot be decrypted by the public runner.
@@ -331,8 +362,16 @@ def sync(token, budget=None):
     marker=ROOT/'maintenance.json'
     daily=marker.exists()
     started=time.monotonic()
-    deadline=started+(10800 if daily else 20400)
-    if budget is None:budget=1500 if daily else 4000
+    global calls_left,stop_at
+    duration=window(datetime.now(timezone.utc),daily) if budget is None else 12600
+    previous=ROOT/'status.json'
+    last=json.loads(previous.read_text()).get('progress',{}) if previous.exists() else {}
+    if not duration or last.get('retryAt',0)>time.time() or last.get('http') in (401,403):
+        print('Protected interval or authorization hold. No BGG requests.')
+        return
+    deadline=stop_at=started+duration
+    if budget is None:budget=680 if daily else 1200
+    calls_left=budget
     queue=AuthorQueue(token)
     requests=0
     errors=set()
@@ -407,7 +446,13 @@ def sync(token, budget=None):
         if not daily and counts and not left and not queue.pending:
             marker.write_text(json.dumps(dict(completed=stamp())))
             progress['continuous']=False
+    except StopTurn:
+        pass
+    except BGGStop as hold:
+        progress.update(http=hold.code,retryAt=hold.until)
+        print('BGG requested stop, HTTP',hold.code,flush=True)
     finally:
+        calls_left=None
         progress['phase']='waiting'
         checkpoint(False)
     print(f"Saved ratings after {requests} calls",flush=True)

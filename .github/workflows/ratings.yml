@@ -1,15 +1,55 @@
-name: PAKOTECA ratings paused
+name: Sync PAKOTECA ratings
 on:
   push:
     branches: [main]
-    paths: ['.github/workflows/ratings.yml']
+    paths:
+      - 'sync_ratings.py'
+      - '.github/workflows/ratings.yml'
   workflow_dispatch:
+  schedule:
+    - cron: '41 0,6,12,18 * * *'
 concurrency:
   group: pakoteca-ratings
-  cancel-in-progress: true
-permissions: {}
+  cancel-in-progress: false
+permissions:
+  contents: write
 jobs:
-  paused:
+  ratings:
     runs-on: ubuntu-latest
+    timeout-minutes: 235
     steps:
-      - run: echo "Rating and country imports suspended. No BGG requests."
+      - uses: actions/checkout@v4
+        with:
+          ref: main
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Choose initial import or daily maintenance
+        id: plan
+        env:
+          SCHEDULE: ${{ github.event.schedule }}
+        run: |
+          python - <<'PY'
+          import json, os
+          from pathlib import Path
+          marker = Path("reader-v2/maintenance.json")
+          daily = marker.is_file()
+          schedule = os.environ.get("SCHEDULE", "")
+          from datetime import datetime, timezone
+          now = datetime.now(timezone.utc)
+          enabled = not schedule or not daily or now.hour in (12,13,14)
+          status = json.loads(Path("reader-v2/status.json").read_text())
+          last = status.get("progress", {}).get("started")
+          if schedule and not status.get("suspended") and last and (now-datetime.fromisoformat(last)).total_seconds()<5*3600:
+              enabled = False
+          print("Daily maintenance:", daily, "Run sync:", enabled)
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              print("enabled=" + str(enabled).lower(), file=out)
+          PY
+      - if: steps.plan.outputs.enabled == 'true'
+        run: python -m pip install cryptography==46.0.3
+      - name: Save encrypted comment batches and aggregate votes
+        if: steps.plan.outputs.enabled == 'true'
+        env:
+          BGG_TOKEN: ${{ secrets.BGG_TOKEN }}
+        run: python -u sync_ratings.py
